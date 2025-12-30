@@ -1,0 +1,300 @@
+import os
+import re
+import tempfile
+import asyncio
+import shutil
+import subprocess
+from typing import Optional
+import logging
+
+from .. import loader, utils
+
+logger = logging.getLogger(__name__)
+
+# Попытка импортировать speech_recognition (необходимо)
+try:
+    import speech_recognition as sr  # type: ignore
+except Exception:
+    sr = None
+
+
+@loader.tds
+class GS(loader.Module):
+    strings = {
+        "name": "GS",
+        "usage": "Использование: ответьте (.gs) на голосовое сообщение (voice/ogg или audio).",
+        "no_reply": "Нужно ответить на голосовое/аудио сообщение командой .gs (reply).",
+        "processing": "<emoji document_id=5384495727562989608>✅</emoji> Распознаю текст",
+        "no_audio_found": "Не удалось найти аудиоконтент в ответном сообщении.",
+        "ffmpeg_missing": "Ошибка: ffmpeg не найден. Установите ffmpeg и убедитесь, что он в PATH.",
+        "sr_missing": "Модуль speech_recognition не установлен. Установите пакет: pip install SpeechRecognition",
+        "error": "Ошибка: {}",
+        # Заголовок результата (эмодзи + текст) — без <b> внутри строки
+        "result_prefix": "<emoji document_id=5454359387881620533>😶</emoji> Распознанный текст",
+        "result_empty": "Распознавание выполнено, но текст пустой или не распознан.",
+        "too_large": "Файл слишком большой для обработки (>{} MB).",
+    }
+
+    MAX_PROCESS_SIZE = 100 * 1024 * 1024  # 100 MB
+    FORCED_LANGUAGE = "ru-RU"
+
+    def __init__(self):
+        super().__init__()
+        self._client = None
+
+    async def client_ready(self, client, db):
+        self._client = client
+
+    async def _download_reply_media(self, reply_msg, target_dir: str) -> Optional[str]:
+        if not reply_msg:
+            return None
+        has_media = getattr(reply_msg, "media", None) is not None
+        if not has_media:
+            return None
+        out_name = os.path.join(target_dir, "voice_input")
+        try:
+            path = await self._client.download_media(reply_msg, file=out_name)
+            return path
+        except Exception:
+            try:
+                path = await self._client.download_media(reply_msg)
+                return path
+            except Exception:
+                logger.exception("Failed to download media")
+                return None
+
+    def _ensure_ffmpeg(self) -> bool:
+        try:
+            subprocess.run(["ffmpeg", "-version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            return True
+        except Exception:
+            return False
+
+    def _convert_to_wav(self, input_path: str, output_path: str) -> None:
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-i",
+            input_path,
+            "-ac",
+            "1",
+            "-ar",
+            "16000",
+            "-vn",
+            output_path,
+        ]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+    def _transcribe_with_sr_google(self, wav_path: str, language: Optional[str] = None) -> str:
+        if sr is None:
+            raise RuntimeError(self.strings["sr_missing"])
+        r = sr.Recognizer()
+        with sr.AudioFile(wav_path) as src:
+            audio = r.record(src)
+        lang = language or self.FORCED_LANGUAGE
+        try:
+            return r.recognize_google(audio, language=lang)
+        except sr.UnknownValueError:
+            return ""
+        except sr.RequestError as e:
+            raise RuntimeError(f"Google Speech API error: {e}")
+
+    def _blocking_recognize(self, media_path: str) -> str:
+        """
+        Блокирующая функция, которая будет вызвана в executor.
+        Возвращает распознанный текст или бросает исключение.
+        """
+        try:
+            size = os.path.getsize(media_path)
+            if size and size > self.MAX_PROCESS_SIZE:
+                max_mb = int(self.MAX_PROCESS_SIZE / (1024 * 1024))
+                raise RuntimeError(self.strings["too_large"].format(max_mb))
+        except Exception:
+            # если не удалось получить размер, продолжаем
+            pass
+
+        if not self._ensure_ffmpeg():
+            raise RuntimeError(self.strings["ffmpeg_missing"])
+
+        tmpdir = tempfile.mkdtemp(prefix="gs_")
+        wav_path = os.path.join(tmpdir, "input.wav")
+        try:
+            self._convert_to_wav(media_path, wav_path)
+            # фиксируем русский язык
+            return self._transcribe_with_sr_google(wav_path, language=self.FORCED_LANGUAGE)
+        finally:
+            try:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+            except Exception:
+                pass
+
+    async def _run_recognition(self, input_file: str) -> str:
+        """
+        Асинхронная оболочка вокруг blocking_recognize с корректной обработкой отмены.
+        """
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(None, self._blocking_recognize, input_file)
+        try:
+            return await fut
+        except asyncio.CancelledError:
+            # пытаемся отменить future (не гарантируется, если задача уже в потоке)
+            try:
+                fut.cancel()
+            except Exception:
+                pass
+            raise
+
+    EMOJI_TAG_RE = re.compile(r"(<emoji[^>]*>.*?</emoji>)", re.DOTALL | re.IGNORECASE)
+
+    def _escape_preserve_emoji(self, text: str) -> str:
+        """
+        Экранирует HTML в тексте, но сохраняет тэги <emoji ...>...</emoji> неизменными.
+        Используется для статусов и прочих простых сообщений, где мы НЕ вкладываем свои HTML-тэги.
+        """
+        if not text:
+            return ""
+        parts = []
+        placeholders = {}
+        idx = 0
+
+        def _ph():
+            nonlocal idx
+            ph = f"__EMOJI_PH_{idx}__"
+            idx += 1
+            return ph
+
+        last = 0
+        for m in self.EMOJI_TAG_RE.finditer(text):
+            start, end = m.span()
+            before = text[last:start]
+            if before:
+                parts.append(utils.escape_html(before))
+            ph = _ph()
+            placeholders[ph] = m.group(1)
+            parts.append(ph)
+            last = end
+        tail = text[last:]
+        if tail:
+            parts.append(utils.escape_html(tail))
+        joined = "".join(parts)
+        for k, v in placeholders.items():
+            joined = joined.replace(k, v)
+        return joined
+
+    def _wrap_bold_blockquote(self, raw_text: str) -> str:
+        """
+        Обёртываем текст в цитату и добавляем <b> поверх всего содержимого.
+        raw_text проходит через _escape_preserve_emoji — т.е. любые HTML-тэги в raw_text будут экранированы,
+        а тэги <emoji ...> останутся.
+        Используется для статуса/ошибок, где мы не вставляем свои HTML-тэги внутрь raw_text.
+        """
+        return f"<blockquote><b>{self._escape_preserve_emoji(raw_text)}</b></blockquote>"
+
+    def _wrap_blockquote_html(self, safe_html: str) -> str:
+        """
+        Оборачивает заранее подготовленный безопасный HTML в цитату <blockquote>...</blockquote>
+        без дополнительного экранирования. Входная строка должна быть безопасна:
+        - пользовательские данные должны быть экранированы через utils.escape_html()
+        - emoji-тэги (если есть) должны быть сохранены вызовом _escape_preserve_emoji на частях, где нужно
+        """
+        return f"<blockquote>{safe_html}</blockquote>"
+
+    @loader.command(ru_doc="Распознаёт голосовое сообщение (reply) — .gs")
+    async def gs(self, message):
+        try:
+            reply = await message.get_reply_message()
+            if not reply:
+                await utils.answer(message, self.strings["no_reply"])
+                return
+
+            # отправка статуса
+            status_msg = None
+            try:
+                chat = getattr(message, "chat_id", None) or getattr(message, "peer_id", None) or getattr(message, "chat", None)
+                status_msg = await self._client.send_message(chat, self._wrap_bold_blockquote(self.strings["processing"]), parse_mode="html")
+            except Exception:
+                try:
+                    status_msg = await message.reply(self._wrap_bold_blockquote(self.strings["processing"]), parse_mode="html")
+                except Exception:
+                    status_msg = None
+
+            media_path = None
+            # используем контекстный TemporaryDirectory для гарантированной очистки
+            try:
+                with tempfile.TemporaryDirectory(prefix="gs_dl_") as tmpdir:
+                    try:
+                        media_path = await self._download_reply_media(reply, tmpdir)
+                    except Exception:
+                        logger.exception("Download error")
+                        media_path = None
+
+                    if not media_path:
+                        try:
+                            if status_msg:
+                                await status_msg.delete()
+                        except Exception:
+                            pass
+                        await utils.answer(message, self.strings["no_audio_found"])
+                        return
+
+                    # Запуск распознавания в executor — корректно обрабатываем отмену
+                    try:
+                        text = await self._run_recognition(media_path)
+                    except asyncio.CancelledError:
+                        # если coroutine отменили — обновим статус и пробросим
+                        try:
+                            if status_msg:
+                                await status_msg.edit(self._wrap_bold_blockquote(utils.escape_html("Отменено")), parse_mode="html")
+                        except Exception:
+                            pass
+                        raise
+                    except Exception as e:
+                        err_text = str(e)
+                        try:
+                            if status_msg:
+                                await status_msg.edit(self._wrap_bold_blockquote(self.strings["error"].format(utils.escape_html(err_text))), parse_mode="html")
+                            else:
+                                await utils.answer(message, self._wrap_bold_blockquote(self.strings["error"].format(utils.escape_html(err_text))), parse_mode="html")
+                        except Exception:
+                            logger.exception("Failed to send error message")
+                        return
+
+                    final = text.strip() if isinstance(text, str) else ""
+                    if not final:
+                        # результат пустой — используем безопасный экранированный текст внутри цитаты
+                        out_text = self._wrap_bold_blockquote(self.strings["result_empty"])
+                    else:
+                        # Экранируем распознанный текст (чтобы в нём никогда не было сырых HTML-тэгов)
+                        escaped_user_text = utils.escape_html(final)
+                        # Подготовим заголовок: сохраним emoji-тэги, экранируем остальное
+                        safe_prefix = self._escape_preserve_emoji(self.strings["result_prefix"])
+                        # Соберём финальный HTML: заголовок (сохранённый emoji) + перенос + жирный экранированный текст
+                        safe_html = f"{safe_prefix}\n\n<b>{escaped_user_text}</b>"
+                        # Оборачиваем готовый безопасный HTML в цитату (без дополнительного экранирования)
+                        out_text = self._wrap_blockquote_html(safe_html)
+
+                    try:
+                        if status_msg:
+                            await status_msg.edit(out_text, parse_mode="html")
+                        else:
+                            await utils.answer(message, out_text, parse_mode="html")
+                    except Exception:
+                        try:
+                            await utils.answer(message, out_text, parse_mode="html")
+                        except Exception:
+                            logger.exception("Failed to send final transcription")
+            finally:
+                # гарантируем попытку удаления статусного сообщения, если оно осталось
+                try:
+                    if status_msg:
+                        # не обязательное действие — можно проигнорировать ошибки
+                        pass
+                except Exception:
+                    pass
+
+        except Exception as e:
+            logger.exception("Unhandled error in .gs command")
+            try:
+                await utils.answer(message, self.strings["error"].format(str(e)))
+            except Exception:
+                pass
